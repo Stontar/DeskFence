@@ -15,9 +15,9 @@ using System.Web.Script.Serialization;
 [assembly: System.Reflection.AssemblyDescription("Minimal desktop fence for Windows")]
 [assembly: System.Reflection.AssemblyCompany("DeskFence contributors")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 
 namespace DeskFence
 {
@@ -34,6 +34,7 @@ namespace DeskFence
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WM_MOUSEACTIVATE = 0x0021;
+        public const uint GW_HWNDPREV = 3;
         public const int MA_NOACTIVATE = 3;
 
         public const uint SHGFI_ICON = 0x100;
@@ -79,6 +80,16 @@ namespace DeskFence
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetParent(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", SetLastError = true)]
@@ -276,14 +287,21 @@ namespace DeskFence
     internal static class DesktopPin
     {
         private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        private static readonly IntPtr HWND_TOP = IntPtr.Zero;
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_FRAMECHANGED = 0x0020;
 
+        public static IntPtr DesktopWindow
+        {
+            get { return Native.FindWindow("Progman", null); }
+        }
+
+        /// <summary>Lowest normal window: above the wallpaper, below every app.</summary>
         public static void Sink(Form f)
         {
             if (f == null || f.IsDisposed || !f.IsHandleCreated) return;
-            // HWND_BOTTOM = lowest normal window: above the wallpaper, below every app.
             Native.SetWindowPos(f.Handle, HWND_BOTTOM, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -294,7 +312,42 @@ namespace DeskFence
             int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
             ex |= Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
             Native.SetWindowLong(h, Native.GWL_EXSTYLE, ex);
-            Sink(f);
+        }
+
+        /// <summary>True as soon as the desktop window sits in front of any of the fences -
+        /// which is exactly what "show desktop" / Win+D / touchpad gestures produce.</summary>
+        public static bool DesktopIsInFront(System.Collections.Generic.List<Form> forms)
+        {
+            IntPtr desktop = DesktopWindow;
+            if (desktop == IntPtr.Zero) return false;
+            var handles = new System.Collections.Generic.HashSet<IntPtr>();
+            foreach (Form form in forms)
+            {
+                if (!form.IsDisposed && form.IsHandleCreated) handles.Add(form.Handle);
+            }
+            if (handles.Count == 0) return false;
+
+            int idx = 0, deskIndex = -1;
+            bool behind = false;
+            Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (h == desktop) deskIndex = idx;
+                // A fence that shows up *after* the desktop is behind it.
+                else if (deskIndex >= 0 && handles.Contains(h)) behind = true;
+                idx++;
+                return !behind && idx < 4000;
+            }, IntPtr.Zero);
+            return behind;
+        }
+        /// <summary>Put the window right above the desktop window in the z-order.</summary>
+        public static void RaiseAboveDesktop(Form f)
+        {
+            if (f == null || f.IsDisposed || !f.IsHandleCreated) return;
+            IntPtr desktop = DesktopWindow;
+            if (desktop == IntPtr.Zero) return;
+            IntPtr above = Native.GetWindow(desktop, Native.GW_HWNDPREV);
+            Native.SetWindowPos(f.Handle, above, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -1714,6 +1767,7 @@ namespace DeskFence
                     Invalidate();
                 }
             }
+
             base.WndProc(ref m);
         }
 
@@ -1905,6 +1959,7 @@ namespace DeskFence
             base.OnShown(e);
             if (_pinned) return;
             DesktopPin.Configure(this);
+            DesktopPin.Sink(this);
             _pinned = true;
             Render();
 
@@ -1925,6 +1980,8 @@ namespace DeskFence
             };
             sinkTimer.Start();
         }
+
+
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
@@ -2053,6 +2110,7 @@ namespace DeskFence
         private readonly List<FenceForm> _forms = new List<FenceForm>();
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _autoItem;
+        private System.Windows.Forms.Timer _watch;
 
         public FenceApp()
         {
@@ -2099,6 +2157,39 @@ namespace DeskFence
             };
             _tray.DoubleClick += delegate { ShowAll(); };
             UpdateAutoItem();
+
+            // The fences live inside the desktop window. If Explorer restarts, that host
+            // disappears together with our windows - re-create them when it happens.
+            _watch = new System.Windows.Forms.Timer();
+            _watch.Interval = 300;
+            _watch.Tick += delegate { CheckDesktopHost(); };
+            _watch.Start();
+        }
+
+        private void CheckDesktopHost()
+        {
+            IntPtr desktop = DesktopPin.DesktopWindow;
+            if (desktop == IntPtr.Zero) return;
+            for (int i = _forms.Count - 1; i >= 0; i--)
+            {
+                FenceForm f = _forms[i];
+                BoxData data = null;
+                try { data = f.Data; } catch { }
+                if (f.IsDisposed || !f.IsHandleCreated)
+                {
+                    _forms.RemoveAt(i);
+                    if (data != null && Store.Config.Boxes.Contains(data)) ShowBox(data);
+                    continue;
+                }
+                if (DesktopPin.DesktopIsInFront(new List<Form>(_forms)))
+                {
+                    foreach (FenceForm other in _forms)
+                    {
+                        if (!other.IsDisposed && other.IsHandleCreated) DesktopPin.RaiseAboveDesktop(other);
+                    }
+                    break;
+                }
+            }
         }
 
         private ToolStripMenuItem Mi(string text, EventHandler h)
